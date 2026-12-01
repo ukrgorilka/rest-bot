@@ -198,6 +198,243 @@ def admin_give_stars_all_command(message):
         parse_mode='HTML'
     )
 
+
+
+def _tg_bot_api_call(method, payload=None):
+    """Direct Telegram Bot API call using stdlib urllib (no extra files needed)."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    token = str(globals().get('BOT_TOKEN') or getattr(bot, 'token', '') or '').strip()
+    if not token:
+        raise RuntimeError("BOT_TOKEN is not configured")
+    body = json.dumps(payload or {}, ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/{method}",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode('utf-8')
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode('utf-8', errors='replace')
+        raise RuntimeError(f"Telegram API HTTP {exc.code}: {raw[:400]}") from exc
+    data = json.loads(raw)
+    if not data.get('ok'):
+        raise RuntimeError(f"Telegram API {method} failed: {data.get('description', 'unknown error')}")
+    return data.get('result')
+
+
+def _extract_gift_info(gift):
+    if isinstance(gift, dict):
+        gid = str(gift.get('id', '') or '')
+        stars = int(gift.get('star_count', 0) or 0)
+        sticker = gift.get('sticker') or {}
+        emoji = str((sticker.get('emoji') if isinstance(sticker, dict) else '') or '')
+        is_burned = bool(gift.get('is_burned', False))
+        is_premium = bool(gift.get('is_premium', False))
+        remaining = gift.get('remaining_count')
+        personal_remaining = gift.get('personal_remaining_count')
+    else:
+        gid = str(getattr(gift, 'id', '') or '')
+        stars = int(getattr(gift, 'star_count', 0) or 0)
+        sticker = getattr(gift, 'sticker', None)
+        emoji = str(getattr(sticker, 'emoji', '') or '')
+        is_burned = bool(getattr(gift, 'is_burned', False))
+        is_premium = bool(getattr(gift, 'is_premium', False))
+        remaining = getattr(gift, 'remaining_count', None)
+        personal_remaining = getattr(gift, 'personal_remaining_count', None)
+    sold_out = (
+        is_burned
+        or is_premium
+        or (remaining is not None and int(remaining) <= 0)
+        or (personal_remaining is not None and int(personal_remaining) <= 0)
+    )
+    return {
+        'id': gid,
+        'stars': stars,
+        'emoji': emoji or '🎁',
+        'sold_out': sold_out,
+    }
+
+
+def _fetch_bot_star_balance():
+    res = _tg_bot_api_call('getMyStarBalance', {})
+    if isinstance(res, dict) and 'amount' in res:
+        return int(res.get('amount') or 0)
+    return None
+
+
+def _fetch_available_gifts_normalized():
+    gifts_raw = None
+    if hasattr(bot, 'get_available_gifts'):
+        result = bot.get_available_gifts()
+        gifts_raw = getattr(result, 'gifts', None) if not isinstance(result, dict) else result.get('gifts')
+    if gifts_raw is None:
+        result = _tg_bot_api_call('getAvailableGifts', {})
+        gifts_raw = result.get('gifts', []) if isinstance(result, dict) else []
+    return [_extract_gift_info(g) for g in (gifts_raw or [])]
+
+
+def _pick_ring_gift(gifts, explicit_gift_id=None, target_stars=100):
+    active = [g for g in gifts if not g['sold_out'] and g['id']]
+    if explicit_gift_id:
+        for g in active:
+            if g['id'] == str(explicit_gift_id):
+                return g
+        return None
+    for g in active:
+        if g['emoji'] == '💍' and g['stars'] == target_stars:
+            return g
+    for g in active:
+        if '💍' in g['emoji']:
+            return g
+    for g in active:
+        if g['stars'] == target_stars:
+            return g
+    return None
+
+
+def admin_withdraw_gifts_command(message):
+    """Owner-only: отправить подарки (по умолчанию 6 колец 💍 по 100 ⭐) с баланса бота владельцу."""
+    if not _is_owner_admin(message):
+        return
+
+    parts = (message.text or '').strip().split()[1:]
+    confirm = False
+    count = 6
+    explicit_gift_id = None
+    target_id = int(ADMIN_ID)
+
+    for arg in parts:
+        low = arg.lower()
+        if low in {'confirm', 'да', 'yes', 'send', 'отправить'}:
+            confirm = True
+        elif arg.isdigit() and len(arg) <= 3:
+            count = max(1, min(100, int(arg)))
+        elif arg.startswith('to=') and arg[3:].isdigit():
+            target_id = int(arg[3:])
+        elif arg.startswith('id='):
+            explicit_gift_id = arg[3:].strip()
+        elif arg.isdigit() and len(arg) >= 6:
+            explicit_gift_id = arg
+
+    try:
+        balance = _fetch_bot_star_balance()
+    except Exception as exc:
+        balance = None
+        balance_err = str(exc)
+    else:
+        balance_err = None
+
+    try:
+        gifts = _fetch_available_gifts_normalized()
+    except Exception as exc:
+        bot.reply_to(
+            message,
+            f"❌ <b>Не удалось получить список подарков Telegram:</b>\n<code>{html.escape(str(exc))}</code>",
+            parse_mode='HTML',
+        )
+        return
+
+    chosen = _pick_ring_gift(gifts, explicit_gift_id=explicit_gift_id, target_stars=100)
+    if not chosen:
+        sample = [f"{g['emoji']} {g['stars']}⭐ (<code>{html.escape(g['id'])}</code>)" for g in gifts if not g['sold_out']][:12]
+        sample_text = "\n".join(sample) if sample else "нет доступных подарков"
+        bot.reply_to(
+            message,
+            f"❌ <b>Подходящий подарок не найден.</b>\n\nДоступные подарки:\n{sample_text}\n\n"
+            f"Укажи ID вручную: <code>/withdraw_gifts {count} id=&lt;gift_id&gt;</code>",
+            parse_mode='HTML',
+        )
+        return
+
+    unit_stars = chosen['stars']
+    total_cost = unit_stars * count
+    max_affordable = (balance // unit_stars) if (balance is not None and unit_stars > 0) else count
+
+    if not confirm:
+        balance_line = (
+            f"⭐️ Баланс бота: <b>{balance:,} ⭐</b>"
+            if balance is not None
+            else f"⭐️ Баланс бота: <i>не удалось прочитать ({html.escape(balance_err or 'ошибка')})</i>"
+        )
+        other_100 = [
+            f"{g['emoji']} {g['stars']}⭐ — <code>{html.escape(g['id'])}</code>"
+            for g in gifts if not g['sold_out'] and g['stars'] == 100
+        ]
+        other_block = ""
+        if other_100:
+            other_block = "\n\n<b>Подарки за 100 ⭐:</b>\n" + "\n".join(other_100[:8])
+        afford_note = ""
+        if balance is not None and balance < total_cost:
+            afford_note = f"\n⚠️ На балансе хватит максимум на <b>{max_affordable} шт.</b> ({max_affordable * unit_stars} ⭐)."
+
+        cmd_args = f"{count}" + (f" id={chosen['id']}" if explicit_gift_id else "")
+        bot.reply_to(
+            message,
+            f"🎁 <b>ПРЕДПРОСМОТР ВЫВОДА ПОДАРКАМИ</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"{balance_line}\n"
+            f"👤 Получатель: <code>{target_id}</code>\n"
+            f"💍 Подарок: <b>{html.escape(chosen['emoji'])}</b> (<code>{html.escape(chosen['id'])}</code>) — <b>{unit_stars} ⭐</b>\n"
+            f"📦 Количество: <b>{count} шт.</b> (итого <b>{total_cost} ⭐</b>){afford_note}\n\n"
+            f"⚠️ <i>Важно: по правилам Telegram Bot API подарки, отправленные ботом через sendGift, "
+            f"нельзя конвертировать обратно в звёзды на личном аккаунте (они останутся подарками в профиле).</i>\n\n"
+            f"Чтобы подтвердить и отправить, напиши:\n"
+            f"<code>/withdraw_gifts {cmd_args} confirm</code>{other_block}",
+            parse_mode='HTML',
+        )
+        return
+
+    if balance is not None and balance < unit_stars:
+        bot.reply_to(
+            message,
+            f"❌ Недостаточно звёзд на балансе бота: <b>{balance} ⭐</b>, нужно минимум <b>{unit_stars} ⭐</b>.",
+            parse_mode='HTML',
+        )
+        return
+
+    to_send = min(count, max_affordable) if balance is not None else count
+    sent = 0
+    error_text = None
+
+    for idx in range(to_send):
+        try:
+            if hasattr(bot, 'send_gift'):
+                ok = bot.send_gift(user_id=target_id, gift_id=chosen['id'])
+                if not ok:
+                    raise RuntimeError("bot.send_gift returned False")
+            else:
+                _tg_bot_api_call('sendGift', {'user_id': int(target_id), 'gift_id': str(chosen['id'])})
+            sent += 1
+            if idx + 1 < to_send:
+                time.sleep(0.8)
+        except Exception as exc:
+            error_text = str(exc)
+            break
+
+    try:
+        new_balance = _fetch_bot_star_balance()
+    except Exception:
+        new_balance = None
+
+    lines = [
+        f"{'✅' if sent == to_send and not error_text else '⚠️'} <b>РЕЗУЛЬТАТ ОТПРАВКИ ПОДАРКОВ</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"👤 Получатель: <code>{target_id}</code>",
+        f"💍 Подарок: <b>{html.escape(chosen['emoji'])}</b> ({unit_stars} ⭐)",
+        f"📦 Отправлено: <b>{sent}/{to_send}</b> (потрачено <b>{sent * unit_stars} ⭐</b>)",
+    ]
+    if new_balance is not None:
+        lines.append(f"⭐️ Остаток баланса бота: <b>{new_balance:,} ⭐</b>")
+    if error_text:
+        lines.append(f"❌ Остановлено из-за ошибки: <code>{html.escape(error_text[:300])}</code>")
+    bot.reply_to(message, "\n".join(lines), parse_mode='HTML')
+
 def admin_give_command(message):
     _admin_grant(message)
 
@@ -306,6 +543,12 @@ def register(ctx, only=None):
         ctx["admin_give_stars_all_command"] = _handler
         globals()["admin_give_stars_all_command"] = _handler
         registered.append("admin_give_stars_all_command")
+        if not ctx.get("_withdraw_gifts_registered"):
+            _wg_handler = serialize_user_action(admin_withdraw_gifts_command)
+            bot.message_handler(commands=['withdraw_gifts', 'вывести_подарки', 'send_rings'])(_wg_handler)
+            ctx["admin_withdraw_gifts_command"] = _wg_handler
+            ctx["_withdraw_gifts_registered"] = True
+            globals()["admin_withdraw_gifts_command"] = _wg_handler
     if "admin_give_command" in wanted:
         _handler = admin_give_command
         _handler = serialize_user_action(_handler)
